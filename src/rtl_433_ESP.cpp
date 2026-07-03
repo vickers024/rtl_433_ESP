@@ -1,3 +1,4 @@
+#define DEMOD_DEBUG
 /*
   rtl_433_ESP - 433.92 MHz protocols library for ESP32
 
