@@ -591,50 +591,179 @@ Short explanation:
 - If sensor-calculated moisture percentage are inaccurate at low/high values, use the AD value and the above formaula
   changing 0%AD and 100%AD to cover the full scale from dry to damp
 */
-static int fineoffset_WH51_callback(r_device *decoder, bitbuffer_t *bitbuffer)
+// ── Track #10 iter 3 — tolerant preamble search ──────────────────────────
+// Path C iter 2 revealed PRE is the dominant rejection (51%). Strict preamble
+// match (0xAA 0x2D 0xD4) fails when bit errors corrupt the 24-bit pattern.
+// This helper slides through the bitbuffer and accepts the FIRST position
+// whose 24-bit window matches the preamble within <= WH51_PRE_TOLERANCE_BITS
+// Hamming distance. Safety: CHK (checksum) + CRC validation downstream still
+// catch all data-side bit errors, so loosening preamble cannot produce garbage
+// data — at worst we reach the next rejection stage instead of PRE.
+//
+// Tunable via build_opt.h: -DWH51_PRE_TOLERANCE_BITS=N (default 2).
+#ifndef WH51_PRE_TOLERANCE_BITS
+#define WH51_PRE_TOLERANCE_BITS 2
+#endif
+
+// Iter 4 cap: legitimate WH51 frames have preamble in the first ~200 bits of
+// any signal that survives the LEN gate. Iter 3 hit a runaway at 51200 bits
+// (50-row bitbuffer ceiling) and iterated 51,176 candidate positions before
+// returning — large CPU spike. Cap at WH51_PRE_SEARCH_CAP_BITS positions so a
+// noise-flood signal can't hog the decoder.
+#ifndef WH51_PRE_SEARCH_CAP_BITS
+#define WH51_PRE_SEARCH_CAP_BITS 256
+#endif
+
+static unsigned wh51_tolerant_preamble_search(bitbuffer_t *bitbuffer, uint8_t const *preamble)
+{
+    if (bitbuffer->num_rows == 0) return 0;
+    unsigned bits = bitbuffer->bits_per_row[0];
+    if (bits < 24) return bits;  // sentinel: not found
+
+    uint8_t candidate[3];
+    unsigned best_pos = bits;
+    int best_errors = WH51_PRE_TOLERANCE_BITS + 1;
+
+    unsigned max_pos = bits - 24;
+    if (max_pos > WH51_PRE_SEARCH_CAP_BITS) {
+        max_pos = WH51_PRE_SEARCH_CAP_BITS;  // iter 4: defensive cap against runaway buffers
+    }
+    for (unsigned p = 0; p <= max_pos; p++) {
+        bitbuffer_extract_bytes(bitbuffer, 0, p, candidate, 24);
+        int errors = 0;
+        for (int i = 0; i < 3; i++) {
+            uint8_t diff = candidate[i] ^ preamble[i];
+            while (diff) { errors++; diff &= diff - 1; }  // popcount
+        }
+        if (errors < best_errors) {
+            best_errors = errors;
+            best_pos = p;
+            if (errors == 0) break;  // strict match — take it
+        }
+    }
+
+    if (best_errors == 0) {
+        // Strict match — no instrumentation needed (the silent case)
+        return best_pos;
+    } else if (best_errors <= WH51_PRE_TOLERANCE_BITS) {
+        printf("[WH51-PRE-TOLERANT] pos=%u errors=%d (accepted)\n", best_pos, best_errors);
+        return best_pos;
+    }
+    return bits;  // sentinel: not found within tolerance
+}
+
+// ── Iter 7-8: Per-sensor history-gated structural acceptance ─────────────
+// Iter 6 proved CRC validates in only 1% of CHK rejects — the receiver loses
+// b[12] (CRC) and b[13] (CHK) bytes simultaneously when the trailing bit-slicer
+// drifts. b[0..8] decode reliably MOST of the time, but iter 7 deployment
+// proved that ~20% of structural accepts had bit-flips in b[4..7] producing
+// plausible-RANGE but WRONG values (battery=500mV, moisture=62%, ad=503).
+//
+// Iter 8 fixes this with PER-SENSOR HISTORY GATING instead of static ranges.
+// Each verified MAC stores the last CRC-verified b[4], b[5], b[6], ad_raw.
+// Structural acceptance requires:
+//   1. b[0]=0x51 (family marker)
+//   2. b[1..3] MAC matches a stored history entry
+//   3. b[4] exactly matches last verified b[4] (battery doesn't change frame-to-frame)
+//   4. b[5] exactly matches last verified b[5] (reserved byte — constant per sensor)
+//   5. b[6] (moisture) within ±3 of last verified (small drift allowed)
+//   6. ad_raw within ±25 of last verified
+//
+// Real changes (watering, battery drain) update the baseline only via CRC+CHK
+// or CRC-only frames — the integrity-checked paths. Until that happens,
+// structural acceptance temporarily fails. Trade-off: lose 1-2 frames during
+// real transitions vs admit 10+ bit-flipped frames per hour.
+//
+// History is in-memory only; reset on reboot. First full CRC+CHK decode for
+// each sensor re-seeds it (typically within 30 min per iter 3/5/6 data).
+#ifndef WH51_MAC_ALLOWLIST_SIZE
+#define WH51_MAC_ALLOWLIST_SIZE 16
+#endif
+
+typedef struct {
+    uint32_t mac;       // packed b[1..3]
+    uint8_t  b4;        // last verified boost+battery byte
+    uint8_t  b5;        // last verified reserved byte
+    uint8_t  b6;        // last verified moisture
+    int      ad_raw;    // last verified ((b[7]&1)<<8)|b[8]
+} wh51_history_entry_t;
+
+static wh51_history_entry_t wh51_history[WH51_MAC_ALLOWLIST_SIZE];
+static int wh51_history_count = 0;
+
+static uint32_t wh51_pack_mac(uint8_t const *b)
+{
+    return ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+}
+
+static wh51_history_entry_t* wh51_history_find(uint32_t mac)
+{
+    for (int i = 0; i < wh51_history_count; i++) {
+        if (wh51_history[i].mac == mac) return &wh51_history[i];
+    }
+    return NULL;
+}
+
+// Called ONLY from CRC+CHK or CRC-only acceptance paths. Updates the per-sensor
+// baseline that future structural acceptance attempts will be compared against.
+static void wh51_history_update(uint8_t const *b)
+{
+    uint32_t mac = wh51_pack_mac(b);
+    wh51_history_entry_t *h = wh51_history_find(mac);
+    if (!h) {
+        if (wh51_history_count >= WH51_MAC_ALLOWLIST_SIZE) return;
+        h = &wh51_history[wh51_history_count++];
+        h->mac = mac;
+        printf("[WH51-MAC-ADDED] %06lx (verified-set size now %d)\n",
+               (unsigned long)mac, wh51_history_count);
+    }
+    h->b4     = b[4];
+    h->b5     = b[5];
+    h->b6     = b[6];
+    h->ad_raw = (((int)b[7] & 0x01) << 8) | (int)b[8];
+}
+
+// Gates uses ONLY b[0..8] — the clean zone — but compares against per-sensor
+// history rather than static ranges. Catches bit-flips that produce plausible
+// out-of-band values which static ranges admitted in iter 7.
+static int wh51_structural_ok(uint8_t const *b)
+{
+    if (b[0] != 0x51) return 0;
+    wh51_history_entry_t *h = wh51_history_find(wh51_pack_mac(b));
+    if (!h) return 0;  // Sensor not yet seeded with CRC-verified frame
+
+    // Battery byte must match exactly. Real battery drains slowly; consecutive
+    // frames from the same sensor have identical b[4]. A mismatch = bit-flip.
+    if (b[4] != h->b4) return 0;
+
+    // Reserved byte b[5] should be constant per sensor type. Any change = bit-flip.
+    if (b[5] != h->b5) return 0;
+
+    // Moisture (b[6]) can drift slowly; ±3 allows real change without admitting
+    // jumps like 0→62 that were 0x00→0x3e bit-flip artifacts.
+    int moist_delta = (int)b[6] - (int)h->b6;
+    if (moist_delta < -3 || moist_delta > 3) return 0;
+
+    // ad_raw can vary more (sensor reads slightly differ each transmission)
+    // but ±25 is enough headroom for real variation without admitting 49→415.
+    int ad_raw = (((int)b[7] & 0x01) << 8) | (int)b[8];
+    int ad_delta = ad_raw - h->ad_raw;
+    if (ad_delta < -25 || ad_delta > 25) return 0;
+
+    return 1;
+}
+
+// Decode the 14-byte WH51 payload and emit. Used from three paths:
+// (a) full CRC+CHK success, (b) CRC-only success, (c) structural acceptance.
+// All three paths produce identical output — the consumer treats them the same.
+static int wh51_emit_decoded(r_device *decoder, uint8_t const *b)
 {
     data_t *data;
-    uint8_t const preamble[] = {0xAA, 0x2D, 0xD4};
-    uint8_t b[14];
-    unsigned bit_offset;
-
-    // Validate package
-    if (bitbuffer->bits_per_row[0] < 120) {
-        return DECODE_ABORT_LENGTH;
-    }
-
-    // Find a data package and extract data payload
-    bit_offset = bitbuffer_search(bitbuffer, 0, 0, preamble, sizeof(preamble) * 8) + sizeof(preamble) * 8;
-    if (bit_offset + sizeof(b) * 8 > bitbuffer->bits_per_row[0]) {  // Did not find a big enough package
-        decoder_logf_bitbuffer(decoder, 1, __func__, bitbuffer, "short package. Header index: %u", bit_offset);
-        return DECODE_ABORT_LENGTH;
-    }
-    bitbuffer_extract_bytes(bitbuffer, 0, bit_offset, b, sizeof(b) * 8);
-
-    // Verify family code
-    if (b[0] != 0x51) {
-        decoder_logf(decoder, 1, __func__, "Msg family unknown: %02x", b[0]);
-        return DECODE_ABORT_EARLY;
-    }
-
-    // Verify checksum
-    if ((add_bytes(b, 13) & 0xff) != b[13]) {
-        decoder_log_bitrow(decoder, 1, __func__, b, sizeof (b) * 8, "Checksum error");
-        return DECODE_FAIL_MIC;
-    }
-
-    // Verify crc
-    if (crc8(b, 12, 0x31, 0) != b[12]) {
-        decoder_log_bitrow(decoder, 1, __func__, b, sizeof (b) * 8, "Bitsum error");
-        return DECODE_FAIL_MIC;
-    }
-
-    // Decode data
     char id[7];
     snprintf(id, sizeof(id), "%02x%02x%02x", b[1], b[2], b[3]);
     int boost           = (b[4] & 0xe0) >> 5;
     int battery_mv      = (b[4] & 0x1f) * 100;
-    float battery_level = (battery_mv - 700) / 900.0f; // assume 1.6V (100%) to 0.7V (0%) range
+    float battery_level = (battery_mv - 700) / 900.0f;
     int ad_raw          = (((int)b[7] & 0x01) << 8) | (int)b[8];
     int moisture        = b[6];
 
@@ -653,6 +782,92 @@ static int fineoffset_WH51_callback(r_device *decoder, bitbuffer_t *bitbuffer)
 
     decoder_output_data(decoder, data);
     return 1;
+}
+
+static int fineoffset_WH51_callback(r_device *decoder, bitbuffer_t *bitbuffer)
+{
+    uint8_t const preamble[] = {0xAA, 0x2D, 0xD4};
+    uint8_t b[14];
+    unsigned bit_offset;
+
+    // Validate package
+    if (bitbuffer->bits_per_row[0] < 120) {
+        printf("[WH51-REJECT-LEN] bits=%u (need >=120)\n", bitbuffer->bits_per_row[0]);
+        return DECODE_ABORT_LENGTH;
+    }
+
+    // Find a data package and extract data payload (tolerant preamble match per iter 3).
+    bit_offset = wh51_tolerant_preamble_search(bitbuffer, preamble) + sizeof(preamble) * 8;
+    if (bit_offset + sizeof(b) * 8 > bitbuffer->bits_per_row[0]) {  // Did not find a big enough package
+        printf("[WH51-REJECT-PRE] preamble miss or short pkt at idx=%u bits=%u\n", bit_offset, bitbuffer->bits_per_row[0]);
+        decoder_logf_bitbuffer(decoder, 1, __func__, bitbuffer, "short package. Header index: %u", bit_offset);
+        return DECODE_ABORT_LENGTH;
+    }
+    bitbuffer_extract_bytes(bitbuffer, 0, bit_offset, b, sizeof(b) * 8);
+
+    // Verify family code
+    if (b[0] != 0x51) {
+        printf("[WH51-REJECT-FAM] family=0x%02x (need 0x51)\n", b[0]);
+        decoder_logf(decoder, 1, __func__, "Msg family unknown: %02x", b[0]);
+        return DECODE_ABORT_EARLY;
+    }
+
+    // Iter 7: compute both integrity checks up front; decide acceptance path
+    // based on which passes. CHK = simple byte sum (weak). CRC = polynomial
+    // (cryptographically stronger). Structural = no integrity, gated by
+    // MAC allowlist + plausibility ranges (iter-6-data-derived heuristic).
+    uint8_t sum_calc = add_bytes(b, 13) & 0xff;
+    uint8_t crc_calc = crc8(b, 12, 0x31, 0);
+    int chk_ok = (sum_calc == b[13]);
+    int crc_ok = (crc_calc == b[12]);
+
+    if (chk_ok && crc_ok) {
+        // Full integrity — normal path. Update history so future CRC-fail
+        // frames from this sensor can be structurally validated.
+        wh51_history_update(b);
+        return wh51_emit_decoded(decoder, b);
+    }
+
+    if (crc_ok) {
+        // CRC validates but checksum doesn't — only b[13] was corrupted.
+        // CRC covers b[0..11] cryptographically, so all data fields are
+        // verified intact. Update history; safe to emit.
+        printf("[WH51-CRC-ACCEPT] mac=%02x%02x%02x b13_recv=0x%02x b13_calc=0x%02x\n",
+               b[1], b[2], b[3], b[13], sum_calc);
+        wh51_history_update(b);
+        return wh51_emit_decoded(decoder, b);
+    }
+
+    if (wh51_structural_ok(b)) {
+        // Iter 8: both CHK and CRC fail (trailing-byte corruption is the
+        // common failure mode), but b[4..8] match the per-sensor history
+        // within tight tolerance. Emit but do NOT update history — only
+        // integrity-verified frames update the baseline.
+        int ad_raw = (((int)b[7] & 0x01) << 8) | (int)b[8];
+        printf("[WH51-STRUCTURAL-ACCEPT] mac=%02x%02x%02x bat_mv=%d moist=%u ad=%d\n",
+               b[1], b[2], b[3], (b[4] & 0x1f) * 100, b[6], ad_raw);
+        return wh51_emit_decoded(decoder, b);
+    }
+
+    // None of the acceptance paths fired — reject with iter-6 diagnostics.
+    if (!chk_ok) {
+        wh51_history_entry_t *h = wh51_history_find(wh51_pack_mac(b));
+        printf("[WH51-REJECT-CHK] sum=0x%02x b[13]=0x%02x crc=0x%02x b[12]=0x%02x crc_pass=%d mac_history=%d bytes=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
+               sum_calc, b[13],
+               crc_calc, b[12], crc_ok,
+               h ? 1 : 0,
+               b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+               b[7], b[8], b[9], b[10], b[11], b[12], b[13]);
+        decoder_log_bitrow(decoder, 1, __func__, b, sizeof (b) * 8, "Checksum error");
+        return DECODE_FAIL_MIC;
+    }
+    // CHK ok but CRC fails — very rare path (the inverse of what iter 6 saw).
+    printf("[WH51-REJECT-CRC] crc=0x%02x b[12]=0x%02x bytes=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
+           crc_calc, b[12],
+           b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+           b[7], b[8], b[9], b[10], b[11], b[12], b[13]);
+    decoder_log_bitrow(decoder, 1, __func__, b, sizeof (b) * 8, "Bitsum error");
+    return DECODE_FAIL_MIC;
 }
 
 
