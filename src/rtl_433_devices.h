@@ -88,6 +88,7 @@
     DECL(fineoffset_WH2)             \
     DECL(fineoffset_WH25)            \
     DECL(fineoffset_WH51)            \
+    DECL(fineoffset_WH52)            \
     DECL(fineoffset_WH0530)          \
     DECL(fineoffset_wh1050)          \
     DECL(tfa_303151)                 \
@@ -298,8 +299,9 @@
     DECL(prologue)        \
     DECL(philips_aj3650)  \
     DECL(fineoffset_WH51) \
+    DECL(fineoffset_WH52) \
 /* Add new personal decoders here. */
-#  define NUMOFDEVICES 5
+#  define NUMOFDEVICES 6
 #endif
 
 #define DECL(name) extern r_device name;

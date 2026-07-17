@@ -1255,6 +1255,206 @@ r_device const fineoffset_WH51 = {
         .fields      = output_fields_WH51,
 };
 
+// ---------------------------------------------------------------------------
+// Fine Offset / Ecowitt WH52 3-in-1 Soil Sensor (moisture + temperature + EC)
+// WH52-INTEGRATION-SUB-ARC-2-v_FINAL (source-grep marker; not asar-bundled)
+//
+// Partial decoder: family+id+boost+temperature+moisture+ad_raw emitted.
+// EC bytes 7/9/10/11 emitted as hex passthrough in ec_raw field pending
+// community decode (rtl_433 issue #3614). CRC unverified; mic="UNVERIFIED".
+// Unknown byte discipline: every byte 0-23 + trailing nibble accounted for.
+// Determinism: same packet -> same JSON across all supported platforms.
+//
+// See docs/wh52-integration/WH52_SUB_ARC_2_RTL_433_ESP_DECODER_PORT_SCOPING_MEMO_v_FINAL.md
+// ---------------------------------------------------------------------------
+
+// Compile-time flag: strict-by-default factory-block enforcement.
+// Set to 1 to soft-verify (log mismatch but decode anyway) - for use if community
+// reports factory-block variance across WH52 units. See scoping memo section 3.3.
+// Factory block bytes 12-19 invariant across 102 packets from single WH52 unit;
+// strict-match is a valuable structural discriminator absent CRC verification.
+#ifndef WH52_SOFT_FACTORY_BLOCK
+#define WH52_SOFT_FACTORY_BLOCK 0
+#endif
+
+/**
+Fine Offset / Ecowitt WH52 3-in-1 Soil Moisture / Temperature / EC Sensor.
+
+915 MHz FSK PCM (58us bit width), family byte 0xA2, 24-byte payload + 4-bit trailing padding.
+Partial decoder - family + id + boost + temperature + moisture + ad_raw emitted.
+EC bytes 7/9/10/11 emitted as hex passthrough in ec_raw field pending community
+decode (rtl_433 issue #3614). CRC unverified; mic="UNVERIFIED".
+
+Data layout (24 bytes payload + 4-bit trailing padding):
+
+    aa aa aa 2d d4  A2 II II II TB TT MM E1 AD E2 E3 E4 {factory 8 bytes} S1 S2 CC CC .
+                    00 01 02 03 04 05 06 07 08 09 10 11 12------------19  20 21 22 23  <-nibble
+
+- Sync:          aa aa aa 2d d4 (preamble + sync word)
+- FF (byte 0):   Family code 0xA2 (WH52)
+- IIIIII (1-3):  Device ID (3 bytes; WSView Plus displays last 2 bytes only)
+- T (byte 4[7:5]): Boost counter - top 3 bits (0-7; decrements each transmission)
+- B (byte 4[3:0]): Temperature high nibble - low 4 bits of byte 4
+- TT (byte 5):   Temperature low byte. Full 12-bit temp = (B<<8 | TT);
+                 T_celsius = (raw - 400) / 10  (identical to WH24/WH25 encoding)
+- MM (byte 6):   Moisture % (0-100 cooked)
+- E1-E4 (7,9,10,11): EC-related bytes; encoding unknown; emitted as ec_raw passthrough
+- AD (byte 8):   Moisture AD raw (0-255 scale; note WH52 uses 8-bit AD, WH51 uses 10-bit)
+- Factory block (12-19): 68 45 93 58 80 5e 7b 29 - invariant across 102 captured
+                          packets from single unit; used as sanity gate; not emitted
+- S1 (byte 20):  Nearly-invariant status (0x41 x 93 / 0x42 x 9); not emitted
+- S2 (byte 21):  Nearly-invariant status (0x08 x 101 / 0x11 x 1 outlier); not emitted
+- CCCC (22-23):  CRC + checksum candidates; algorithm unverified
+- Trailing nibble: bit-alignment padding
+
+Ground-truth-verified against Ecowitt GW1100 across dry / fresh water / salt water
+regimes at 22-26 C.
+*/
+static int fineoffset_WH52_callback(r_device *decoder, bitbuffer_t *bitbuffer)
+{
+    data_t *data;
+    uint8_t const preamble[] = {0xAA, 0x2D, 0xD4};
+    uint8_t const factory_block[] = {0x68, 0x45, 0x93, 0x58,
+                                     0x80, 0x5E, 0x7B, 0x29};
+    uint8_t b[24];
+    unsigned bit_offset;
+
+    // Gate 1: minimum packet length (24-byte payload + preamble/sync headroom)
+    if (bitbuffer->bits_per_row[0] < 192) {
+        return DECODE_ABORT_LENGTH;
+    }
+
+    // Find preamble + extract 24-byte payload
+    bit_offset = bitbuffer_search(bitbuffer, 0, 0, preamble,
+                                  sizeof(preamble) * 8) + sizeof(preamble) * 8;
+    if (bit_offset + sizeof(b) * 8 > bitbuffer->bits_per_row[0]) {
+        return DECODE_ABORT_LENGTH;
+    }
+    bitbuffer_extract_bytes(bitbuffer, 0, bit_offset, b, sizeof(b) * 8);
+
+    // Gate 2: family byte
+    if (b[0] != 0xA2) {
+        return DECODE_ABORT_EARLY;
+    }
+
+    // Gate 3: factory-block strict match (bytes 12-19 invariant per 102-packet corpus)
+    // Rich diagnostic on mismatch makes community-caused mismatches actionable.
+    if (memcmp(&b[12], factory_block, sizeof(factory_block)) != 0) {
+        decoder_logf(decoder, 1, __func__,
+            "WH52 factory-block mismatch - likely not a WH52 or corrupt packet");
+        for (int i = 0; i < 8; i++) {
+            if (b[12 + i] != factory_block[i]) {
+                decoder_logf(decoder, 1, __func__,
+                    "  First mismatch: byte %d (expected 0x%02x, got 0x%02x)",
+                    12 + i, factory_block[i], b[12 + i]);
+                break;
+            }
+        }
+        decoder_logf(decoder, 1, __func__,
+            "  Expected 12-19: 68 45 93 58 80 5e 7b 29");
+        decoder_logf(decoder, 1, __func__,
+            "  Received 12-19: %02x %02x %02x %02x %02x %02x %02x %02x",
+            b[12], b[13], b[14], b[15],
+            b[16], b[17], b[18], b[19]);
+
+#if WH52_SOFT_FACTORY_BLOCK
+        // Soft-verify: continue decoding despite mismatch
+#else
+        return DECODE_FAIL_SANITY;
+#endif
+    }
+
+    // Field extraction
+
+    // Device ID (bytes 1-3) - 3-byte big-endian, formatted as 6-char lowercase hex
+    char id[7];
+    snprintf(id, sizeof(id), "%02x%02x%02x", b[1], b[2], b[3]);
+
+    // Boost counter (byte 4 top 3 bits)
+    int boost = (b[4] >> 5) & 0x07;
+
+    // Temperature - 12-bit at byte 4 low nibble + byte 5, encoded (T*10 + 400)
+    int temp_raw = (((int)(b[4] & 0x0F)) << 8) | (int)b[5];
+    float temperature_C = (temp_raw - 400) / 10.0f;
+
+    // Temperature envelope warn but decode per Charter 3.6.7.1
+    if (temp_raw > 1000) {
+        decoder_logf(decoder, 1, __func__,
+                     "WH52 temperature out of cultivation envelope: raw=%d",
+                     temp_raw);
+    }
+
+    // Moisture % (byte 6) - 0-100 cooked value
+    int moisture = b[6];
+
+    // Moisture AD raw (byte 8) - 0-255 scale. Field name matches WH51 + upstream
+    // Fine Offset convention. Note WH52 uses 8-bit AD in a different position than
+    // WH51's 10-bit AD; Sub-arc 4 substrate widening decides DB column semantics.
+    int ad_raw = b[8];
+
+    // EC bytes preservation passthrough - bytes 7, 9, 10, 11 as lowercase hex
+    // Decoder owns raw bytes; server owns future interpretation (scoping memo 3.9)
+    char ec_raw[9];
+    snprintf(ec_raw, sizeof(ec_raw), "%02x%02x%02x%02x",
+             b[7], b[9], b[10], b[11]);
+
+    // Unknown byte discipline (scoping memo 3.10) - all 24 bytes + 4-bit trailing
+    // padding accounted for (verified across 102 packets from single WH52 unit):
+    //   b[0]         : family byte 0xA2 - sanity-gate constant
+    //   b[1..3]      : id - emitted
+    //   b[4]         : boost (top 3 bits) + temp high nibble (low 4 bits)
+    //   b[5]         : temp low byte
+    //   b[6]         : moisture %
+    //   b[7,9,10,11] : EC bytes - emitted as ec_raw passthrough
+    //   b[8]         : moisture AD
+    //   b[12..19]    : factory-signature block - sanity-gate constant
+    //   b[20]        : nearly-invariant status (0x41 x 93 / 0x42 x 9)
+    //   b[21]        : nearly-invariant 0x08 (101/102 packets)
+    //   b[22..23]    : CRC + checksum candidates - not emitted
+    //   Trailing nibble: bit-alignment padding - not extracted
+
+    /* clang-format off */
+    data = data_make(
+            "model",         "",                    DATA_STRING, "Fineoffset-WH52",
+            "id",            "ID",                  DATA_STRING, id,
+            "boost",         "Transmission boost",  DATA_INT,    boost,
+            "temperature_C", "Temperature",         DATA_FORMAT, "%.1f C",
+                                                    DATA_DOUBLE, (double)temperature_C,
+            "moisture",      "Moisture",            DATA_FORMAT, "%u %%",
+                                                    DATA_INT,    moisture,
+            "ad_raw",        "AD raw",              DATA_INT,    ad_raw,
+            "ec_raw",        "EC raw bytes (pending decode)",
+                                                    DATA_STRING, ec_raw,
+            "mic",           "Integrity",           DATA_STRING, "UNVERIFIED",
+            NULL);
+    /* clang-format on */
+
+    decoder_output_data(decoder, data);
+    return 1;
+}
+
+static char const *const output_fields_WH52[] = {
+        "model",
+        "id",
+        "boost",
+        "temperature_C",
+        "moisture",
+        "ad_raw",
+        "ec_raw",
+        "mic",
+        NULL,
+};
+
+r_device const fineoffset_WH52 = {
+        .name        = "Fine Offset Electronics / Ecowitt WH52 3-in-1 Soil Sensor (moisture / temperature / EC - partial decode)",
+        .modulation  = FSK_PULSE_PCM,
+        .short_width = 58,  // Bit width = 58us (matches WH51 family)
+        .long_width  = 58,  // NRZ encoding
+        .reset_limit = 5000,
+        .decode_fn   = &fineoffset_WH52_callback,
+        .fields      = output_fields_WH52,
+};
+
 r_device const fineoffset_WH0530 = {
         .name        = "Fine Offset Electronics, WH0530 Temperature/Rain Sensor",
         .modulation  = OOK_PULSE_PWM,
