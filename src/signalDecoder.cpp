@@ -362,7 +362,7 @@ void rtlSetup() {
       memcpy(&cfg->devices[102], &tpms_toyota, sizeof(r_device));
       memcpy(&cfg->devices[103], &tpms_truck, sizeof(r_device));
       memcpy(&cfg->devices[104], &vevor_7in1, sizeof(r_device));
-      memcpy(&cfg->devices[105], &fineoffset_WH52, sizeof(r_device));
+      memcpy(&cfg->devices[105], &fineoffset_wh52, sizeof(r_device));
     }
 
     // end of fragment
