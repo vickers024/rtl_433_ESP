@@ -287,7 +287,7 @@
     DECL(yale_hsa)                   \
     /* Add new decoders here. */
 #  define NUMOF_OOK_DEVICES 170
-#  define NUMOF_FSK_DEVICES 105
+#  define NUMOF_FSK_DEVICES 106
 /* Add new decoders here. */
 #else
 /**
